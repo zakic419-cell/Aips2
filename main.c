@@ -1,9 +1,8 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
-#include <fileXio_rpc.h>
-#define NEWLIB_PORT_AWARE
 #include <ctype.h>
 #include <unistd.h>
 #include <tamtypes.h>
@@ -13,16 +12,18 @@
 #include <iopcontrol.h>
 #include <iopheap.h>
 #include <sbv_patches.h>
+#include <ps2sdkapi.h>
 #include <netman.h>
 #include <ps2ip.h>
-#include <netdb.h>
+#include <lwip/netdb.h>
+#include <lwip/sockets.h>
 #include <libpad.h>
 #include <debug.h>
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 
 #define HOST "generativelanguage.googleapis.com"
-#define MODEL "gemini-3.5-flash-lite"
+#define MODEL "gemini-2.5-flash-lite"
 #define CSR (*(volatile u64 *)0x12001000)
 
 extern unsigned char iomanX_irx[], fileXio_irx[], usbd_irx[], bdm_irx[], bdmfs_fatfs_irx[], usbmass_bd_irx[];
@@ -182,7 +183,7 @@ static int pick_key(char *key)
 
 static int network(void)
 {
-    struct ip4_addr zero;
+    ip4_addr_t zero;
     t_ip_info info;
 
     SifExecModuleBuffer(ps2dev9_irx, size_ps2dev9_irx, 0, NULL, NULL);
@@ -221,11 +222,26 @@ static int field(const char *name)
     return 1;
 }
 
+static void json_escape(const char *src, char *dst, size_t max)
+{
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 2 < max; i++) {
+        char c = src[i];
+        if (c == '"' || c == '\\') {
+            dst[j++] = '\\';
+            dst[j++] = c;
+        } else if ((unsigned char)c >= 0x20) {
+            dst[j++] = c;
+        }
+    }
+    dst[j] = 0;
+}
+
 static const char *ask(WOLFSSL_CTX *ctx, const char *key, const char *question)
 {
-    static char body[512], req[1024];
+    static char escaped[410], body[600], req[1024];
     struct sockaddr_in addr;
-    struct hostent *host = gethostbyname(HOST);
+    struct hostent *host = lwip_gethostbyname(HOST);
     int fd, n, total = 0;
 
     if (!host) return "DNS failed. Check the router.";
@@ -233,9 +249,9 @@ static const char *ask(WOLFSSL_CTX *ctx, const char *key, const char *question)
     addr.sin_family = AF_INET;
     addr.sin_port = htons(443);
     memcpy(&addr.sin_addr, host->h_addr_list[0], 4);
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        if (fd >= 0) close(fd);
+    fd = lwip_socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0 || lwip_connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (fd >= 0) lwip_close(fd);
         return "Cannot connect.";
     }
     WOLFSSL *ssl = wolfSSL_new(ctx);
@@ -243,11 +259,12 @@ static const char *ask(WOLFSSL_CTX *ctx, const char *key, const char *question)
 #ifdef HAVE_SNI
     wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, HOST, strlen(HOST));
 #endif
+    json_escape(question, escaped, sizeof(escaped));
     snprintf(body, sizeof(body), "{\"contents\":[{\"parts\":[{\"text\":"
-             "\"Answer in under 80 words, plain ASCII. %s\"}]}]}", question);
-    snprintf(req, sizeof(req), "POST /v1beta/models/" MODEL ":generateContent HTTP/1.0\r\n"
+             "\"Answer in under 80 words, plain ASCII. %s\"}]}]}", escaped);
+    snprintf(req, sizeof(req), "POST /v1beta/models/" MODEL ":generateContent HTTP/1.1\r\n"
              "Host: " HOST "\r\nx-goog-api-key: %s\r\nContent-Type: application/json\r\n"
-             "Content-Length: %d\r\n\r\n%s", key, (int)strlen(body), body);
+             "Connection: close\r\nContent-Length: %d\r\n\r\n%s", key, (int)strlen(body), body);
 
     reply[0] = 0;
     if (wolfSSL_connect(ssl) == WOLFSSL_SUCCESS && wolfSSL_write(ssl, req, strlen(req)) > 0) {
@@ -257,7 +274,7 @@ static const char *ask(WOLFSSL_CTX *ctx, const char *key, const char *question)
         reply[total] = 0;
     }
     wolfSSL_free(ssl);
-    close(fd);
+    lwip_close(fd);
 
     if (!total) return "Secure connection failed.";
     if (field("\"text\":") || field("\"message\":")) return out;
@@ -284,7 +301,6 @@ int main(void)
 
     LOAD(iomanX);
     LOAD(fileXio);
-    fileXioInit();
     LOAD(usbd);
     LOAD(bdm);
     LOAD(bdmfs_fatfs);
