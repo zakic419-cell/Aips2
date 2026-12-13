@@ -15,8 +15,7 @@
 #include <ps2sdkapi.h>
 #include <netman.h>
 #include <ps2ip.h>
-#include <lwip/netdb.h>
-#include <lwip/sockets.h>
+#include <netdb.h>
 #include <libpad.h>
 #include <debug.h>
 #include <wolfssl/options.h>
@@ -241,7 +240,7 @@ static const char *ask(WOLFSSL_CTX *ctx, const char *key, const char *question)
 {
     static char escaped[410], body[600], req[1024];
     struct sockaddr_in addr;
-    struct hostent *host = lwip_gethostbyname(HOST);
+    struct hostent *host = gethostbyname(HOST);
     int fd, n, total = 0;
 
     if (!host) return "DNS failed. Check the router.";
@@ -249,9 +248,9 @@ static const char *ask(WOLFSSL_CTX *ctx, const char *key, const char *question)
     addr.sin_family = AF_INET;
     addr.sin_port = htons(443);
     memcpy(&addr.sin_addr, host->h_addr_list[0], 4);
-    fd = lwip_socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || lwip_connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        if (fd >= 0) lwip_close(fd);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (fd >= 0) close(fd);
         return "Cannot connect.";
     }
     WOLFSSL *ssl = wolfSSL_new(ctx);
@@ -274,7 +273,7 @@ static const char *ask(WOLFSSL_CTX *ctx, const char *key, const char *question)
         reply[total] = 0;
     }
     wolfSSL_free(ssl);
-    lwip_close(fd);
+    close(fd);
 
     if (!total) return "Secure connection failed.";
     if (field("\"text\":") || field("\"message\":")) return out;
