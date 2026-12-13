@@ -3,6 +3,7 @@
 #include <strings.h>
 #include <dirent.h>
 #include <fileXio_rpc.h>
+#define NEWLIB_PORT_AWARE
 #include <ctype.h>
 #include <unistd.h>
 #include <tamtypes.h>
