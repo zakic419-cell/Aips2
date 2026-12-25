@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <libpad.h>
+#include <libkbd.h>
 #include <dirent.h>
 #include <sys/time.h>
 #define NEWLIB_PORT_AWARE
@@ -25,6 +26,8 @@
 extern unsigned char DEV9_irx[], NETMAN_irx[], SMAP_irx[], ROOTS_pem[];
 extern unsigned char IOMANX_irx[], FILEXIO_irx[], BDM_irx[], BDMFS_irx[], USBD_irx[], USBMASS_irx[];
 extern unsigned int size_IOMANX_irx, size_FILEXIO_irx, size_BDM_irx, size_BDMFS_irx, size_USBD_irx, size_USBMASS_irx;
+extern unsigned char PS2KBD_irx[];
+extern unsigned int size_PS2KBD_irx;
 extern unsigned int size_DEV9_irx, size_NETMAN_irx, size_SMAP_irx, size_ROOTS_pem;
 
 static char padbuf[256] __attribute__((aligned(64)));
@@ -104,6 +107,14 @@ static unsigned int pressed(void)
     return hit;
 }
 
+static int kbd_enter(void)
+{
+    char c;
+    while (PS2KbdRead(&c) == 1)
+        if (c == '\n' || c == '\r') return 1;
+    return 0;
+}
+
 static void keyboard(const char *title, char *out, int max, int hide)
 {
     static const char *rows[] = {"1234567890-_", "qwertyuiop.,", "asdfghjkl?!'", "zxcvbnm:;+=@"};
@@ -130,6 +141,21 @@ static void keyboard(const char *title, char *out, int max, int hide)
             draw = 0;
         }
         k = pressed();
+        {
+            char c;
+            while (PS2KbdRead(&c) == 1) {
+                if (c == '\n' || c == '\r') {
+                    if (len) return;
+                } else if (c == 8 || c == 127) {
+                    if (len) out[--len] = 0;
+                    draw = 1;
+                } else if (c >= 32 && c < 127 && len < max - 1) {
+                    out[len++] = c;
+                    out[len] = 0;
+                    draw = 1;
+                }
+            }
+        }
         if (!k) continue;
         draw = 1;
         if (k & PAD_LEFT) x = (x + 11) % 12;
@@ -332,7 +358,7 @@ static void show(const char *text)
             col = 0;
             if (++line == 18) {
                 scr_printf("-- X for more --");
-                while (!(pressed() & PAD_CROSS)) {}
+                while (!(pressed() & PAD_CROSS) && !kbd_enter()) {}
                 scr_clear();
                 scr_printf("\n  ");
                 line = 0;
@@ -340,7 +366,7 @@ static void show(const char *text)
         }
     }
     scr_printf("\n\n  Press X to ask again.");
-    while (!(pressed() & PAD_CROSS)) {}
+    while (!(pressed() & PAD_CROSS) && !kbd_enter()) {}
 }
 
 int main(void)
@@ -377,6 +403,9 @@ int main(void)
     load("bdmfs", BDMFS_irx, size_BDMFS_irx);
     load("usbd", USBD_irx, size_USBD_irx);
     load("usbmass", USBMASS_irx, size_USBMASS_irx);
+    load("ps2kbd", PS2KBD_irx, size_PS2KBD_irx);
+    PS2KbdInit();
+    PS2KbdSetBlockingMode(PS2KBD_NONBLOCKING);
     for (i = 0; i < 10 && !key[0]; i++) { sleep(1); read_key(); }
     scr_printf(key[0] ? "  key.txt found\n" : "  key.txt not found\n");
 
