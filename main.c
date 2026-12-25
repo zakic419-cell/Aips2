@@ -12,13 +12,19 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <libpad.h>
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 
 #define HOST "generativelanguage.googleapis.com"
+#define MODEL "gemini-flash-latest"
 
-extern unsigned char DEV9_irx[], NETMAN_irx[], SMAP_irx[];
-extern unsigned int size_DEV9_irx, size_NETMAN_irx, size_SMAP_irx;
+extern unsigned char DEV9_irx[], NETMAN_irx[], SMAP_irx[], ROOTS_pem[];
+extern unsigned int size_DEV9_irx, size_NETMAN_irx, size_SMAP_irx, size_ROOTS_pem;
+
+static char padbuf[256] __attribute__((aligned(64)));
+static char key[256], question[200], body[1024], request[2048], response[32768], answer[4096];
+static WOLFSSL_CTX *ctx;
 
 static void stop(const char *why)
 {
@@ -26,17 +32,19 @@ static void stop(const char *why)
     SleepThread();
 }
 
-/* Runs before the IOP reset, while the launcher's USB driver is still loaded.
-   The key itself is never printed. */
-static int key_length(void)
+/* Read before the IOP reset, while the launcher's drivers are loaded. */
+static void read_key(void)
 {
-    char key[256] = {0};
-    FILE *f = fopen("mass:key.txt", "r");
-    if (!f) f = fopen("key.txt", "r");
-    if (!f) return -1;
-    if (!fgets(key, sizeof(key), f)) key[0] = 0;
-    fclose(f);
-    return (int)strcspn(key, "\r\n \t");
+    static const char *paths[] = {"mass:/key.txt", "mass:key.txt", "mass0:/key.txt",
+                                  "mc0:/key.txt", "mc1:/key.txt", "key.txt"};
+    int i;
+    for (i = 0; i < 6 && !key[0]; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        if (!fgets(key, sizeof(key), f)) key[0] = 0;
+        fclose(f);
+        key[strcspn(key, "\r\n \t")] = 0;
+    }
 }
 
 static void load(const char *name, void *irx, unsigned int size)
@@ -61,41 +69,173 @@ static int net_send(WOLFSSL *ssl, char *buf, int size, void *ctx)
     return n > 0 ? n : WOLFSSL_CBIO_ERR_CONN_CLOSE;
 }
 
-/* Test only: the server certificate is NOT checked and no key is sent.
-   Certificate checking has to be added before the key goes over this. */
-static void https_test(int sock)
+/* Returns only the buttons that were newly pressed. */
+static unsigned int pressed(void)
 {
-    static const char req[] =
-        "GET / HTTP/1.1\r\nHost: " HOST "\r\nConnection: close\r\n\r\n";
-    char reply[128] = {0};
-    WOLFSSL_CTX *ctx;
-    WOLFSSL *ssl;
+    static unsigned int old = 0;
+    struct padButtonStatus b;
+    unsigned int now, hit;
+    int state = padGetState(0, 0);
+    usleep(16000);
+    if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1) return 0;
+    if (!padRead(0, 0, &b)) return 0;
+    now = 0xffff ^ b.btns;
+    hit = now & ~old;
+    old = now;
+    return hit;
+}
 
-    scr_printf("[7] HTTPS handshake\n");
-    wolfSSL_Init();
-    ctx = wolfSSL_CTX_new(wolfTLSv1_2_client_method());
-    if (!ctx) stop("SSL setup");
-    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, NULL);
-    wolfSSL_CTX_SetIORecv(ctx, net_recv);
-    wolfSSL_CTX_SetIOSend(ctx, net_send);
+static void keyboard(const char *title, char *out, int max, int hide)
+{
+    static const char *rows[] = {"1234567890-_", "qwertyuiop.,", "asdfghjkl?!'", "zxcvbnm:;+=@"};
+    int x = 0, y = 1, shift = 0, len = 0, r, c, draw = 1;
+    out[0] = 0;
+    for (;;) {
+        unsigned int k;
+        if (draw) {
+            scr_clear();
+            scr_printf("\n  %s\n\n  > ", title);
+            if (hide) scr_printf("%d characters, last: %c", len, len ? out[len - 1] : ' ');
+            else scr_printf("%s_", out);
+            scr_printf("\n\n");
+            for (r = 0; r < 4; r++) {
+                scr_printf("   ");
+                for (c = 0; c < 12; c++) {
+                    char ch = rows[r][c];
+                    if (shift && ch >= 'a' && ch <= 'z') ch -= 32;
+                    scr_printf((r == y && c == x) ? "[%c]" : " %c ", ch);
+                }
+                scr_printf("\n\n");
+            }
+            scr_printf("  X type   SQUARE delete   TRIANGLE space\n  L1 capitals   START send\n");
+            draw = 0;
+        }
+        k = pressed();
+        if (!k) continue;
+        draw = 1;
+        if (k & PAD_LEFT) x = (x + 11) % 12;
+        if (k & PAD_RIGHT) x = (x + 1) % 12;
+        if (k & PAD_UP) y = (y + 3) % 4;
+        if (k & PAD_DOWN) y = (y + 1) % 4;
+        if (k & PAD_L1) shift = !shift;
+        if ((k & (PAD_CROSS | PAD_TRIANGLE)) && len < max - 1) {
+            char ch = (k & PAD_TRIANGLE) ? ' ' : rows[y][x];
+            if (shift && ch >= 'a' && ch <= 'z') ch -= 32;
+            out[len++] = ch;
+            out[len] = 0;
+        }
+        if ((k & PAD_SQUARE) && len) out[--len] = 0;
+        if ((k & PAD_START) && len) return;
+    }
+}
+
+/* Copies the JSON string that follows "name": into answer. */
+static int json_string(const char *name)
+{
+    const char *p = strstr(response, name);
+    unsigned int n = 0;
+    if (!p) return 0;
+    p += strlen(name);
+    while (*p == ' ' || *p == ':') p++;
+    if (*p++ != '"') return 0;
+    while (*p && *p != '"' && n < sizeof(answer) - 1) {
+        char ch = *p++;
+        if (ch == '\\' && *p) {
+            ch = *p++;
+            if (ch == 'n') ch = '\n';
+            else if (ch == 't') ch = ' ';
+            else if (ch == 'u') {
+                unsigned int code = 0;
+                sscanf(p, "%4x", &code);
+                for (ch = 0; ch < 4 && *p; ch++) p++;
+                ch = code < 128 ? (char)code : '?';
+            }
+        }
+        if ((unsigned char)ch < 128) answer[n++] = ch;
+    }
+    answer[n] = 0;
+    return 1;
+}
+
+static const char *ask(struct in_addr ip)
+{
+    struct sockaddr_in addr;
+    WOLFSSL *ssl;
+    int sock, n, i, total = 0, len = 0;
+    static char err[64];
+
+    len = sprintf(body, "{\"contents\":[{\"parts\":[{\"text\":\""
+                  "Answer in plain English, under 80 words. ");
+    for (i = 0; question[i]; i++) {
+        if (question[i] == '"' || question[i] == '\\') body[len++] = '\\';
+        body[len++] = question[i];
+    }
+    strcpy(body + len, "\"}]}]}");
+    snprintf(request, sizeof(request),
+             "POST /v1beta/models/" MODEL ":generateContent HTTP/1.0\r\n"
+             "Host: " HOST "\r\nx-goog-api-key: %s\r\n"
+             "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+             key, (int)strlen(body), body);
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(443);
+    addr.sin_addr = ip;
+    sock = lwip_socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return "No socket";
+    if (lwip_connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        lwip_close(sock);
+        return "Cannot connect";
+    }
     ssl = wolfSSL_new(ctx);
-    if (!ssl) stop("SSL session (maybe random numbers)");
+    if (!ssl) { lwip_close(sock); return "SSL setup failed"; }
 #ifdef HAVE_SNI
     wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, HOST, strlen(HOST));
 #endif
+    wolfSSL_check_domain_name(ssl, HOST);
     wolfSSL_SetIOReadCtx(ssl, &sock);
     wolfSSL_SetIOWriteCtx(ssl, &sock);
+    response[0] = 0;
     if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
-        scr_printf("  SSL error %d\n", wolfSSL_get_error(ssl, 0));
-        stop("handshake");
+        snprintf(err, sizeof(err), "Secure connection error %d (check PS2 date)",
+                 wolfSSL_get_error(ssl, 0));
+    } else if (wolfSSL_write(ssl, request, strlen(request)) <= 0) {
+        strcpy(err, "Send failed");
+    } else {
+        while (total < (int)sizeof(response) - 1 &&
+               (n = wolfSSL_read(ssl, response + total, sizeof(response) - 1 - total)) > 0)
+            total += n;
+        response[total] = 0;
+        strcpy(err, "No readable answer");
     }
-    scr_printf("  OK\n[8] server reply\n");
-    if (wolfSSL_write(ssl, req, strlen(req)) <= 0) stop("send");
-    if (wolfSSL_read(ssl, reply, sizeof(reply) - 1) <= 0) stop("no reply");
-    reply[strcspn(reply, "\r\n")] = 0;
-    scr_printf("  %s\n", reply);
     wolfSSL_free(ssl);
-    wolfSSL_CTX_free(ctx);
+    lwip_close(sock);
+    if (json_string("\"text\"") || json_string("\"message\"")) return answer;
+    return err;
+}
+
+static void show(const char *text)
+{
+    int col = 0, line = 0;
+    scr_clear();
+    scr_printf("\n  ");
+    for (; *text; text++) {
+        if (*text == '\n' || (*text == ' ' && col > 60)) col = 70;
+        else { scr_printf("%c", *text); col++; }
+        if (col >= 70) {
+            scr_printf("\n  ");
+            col = 0;
+            if (++line == 18) {
+                scr_printf("-- X for more --");
+                while (!(pressed() & PAD_CROSS)) {}
+                scr_clear();
+                scr_printf("\n  ");
+                line = 0;
+            }
+        }
+    }
+    scr_printf("\n\n  Press X to ask again.");
+    while (!(pressed() & PAD_CROSS)) {}
 }
 
 int main(void)
@@ -103,16 +243,13 @@ int main(void)
     struct ip4_addr ip, nm, gw;
     t_ip_info info;
     struct hostent *host;
-    struct sockaddr_in addr;
-    int i, len, sock;
+    struct in_addr server;
+    int i;
 
     SifInitRpc(0);
     init_scr();
-    scr_printf("\nPS2 NETWORK TEST\n\n[1] key.txt\n");
-    len = key_length();
-    if (len > 0) scr_printf("  OK, %d characters\n", len);
-    else scr_printf("  not found or empty (continuing)\n");
-
+    scr_printf("\nPS2 AI CHAT\n\n");
+    read_key();
     scr_printf("[2] drivers\n");
     while (!SifIopReset("", 0)) {}
     while (!SifIopSync()) {}
@@ -123,6 +260,9 @@ int main(void)
     load("dev9", DEV9_irx, size_DEV9_irx);
     load("netman", NETMAN_irx, size_NETMAN_irx);
     load("smap", SMAP_irx, size_SMAP_irx);
+
+    if (SifLoadModule("rom0:SIO2MAN", 0, NULL) < 0 ||
+        SifLoadModule("rom0:PADMAN", 0, NULL) < 0) stop("pad drivers");
 
     NetManInit();
     ip4_addr_set_zero(&ip);
@@ -149,20 +289,26 @@ int main(void)
     scr_printf("  OK %s\n[5] DNS\n", inet_ntoa(info.ipaddr));
     host = gethostbyname(HOST);
     if (!host) stop("cannot find the server name");
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(443);
-    memcpy(&addr.sin_addr, host->h_addr_list[0], 4);
-    scr_printf("  OK %s\n[6] connect to port 443\n", inet_ntoa(addr.sin_addr));
-    sock = lwip_socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) stop("no socket");
-    if (lwip_connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0)
-        stop("cannot connect");
-    scr_printf("  OK\n");
-    https_test(sock);
-    lwip_close(sock);
+    memcpy(&server, host->h_addr_list[0], 4);
 
-    scr_printf("\nALL TESTS DONE.\n");
-    SleepThread();
+    wolfSSL_Init();
+    ctx = wolfSSL_CTX_new(wolfTLSv1_2_client_method());
+    if (!ctx) stop("SSL setup");
+    if (wolfSSL_CTX_load_verify_buffer_ex(ctx, ROOTS_pem, size_ROOTS_pem,
+            WOLFSSL_FILETYPE_PEM, 0, WOLFSSL_LOAD_FLAG_IGNORE_ERR) != WOLFSSL_SUCCESS)
+        stop("cannot load certificates");
+    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_PEER, NULL);
+    wolfSSL_CTX_SetIORecv(ctx, net_recv);
+    wolfSSL_CTX_SetIOSend(ctx, net_send);
+
+    padInit(0);
+    if (!padPortOpen(0, 0, padbuf)) stop("controller in port 1");
+    if (!key[0]) keyboard("key.txt not found. Type your API key:", key, sizeof(key), 1);
+    for (;;) {
+        keyboard("Ask the AI:", question, sizeof(question), 0);
+        scr_clear();
+        scr_printf("\n  Thinking...\n");
+        show(ask(server));
+    }
     return 0;
 }
