@@ -8,6 +8,7 @@
 #include <netman.h>
 #include <ps2ip.h>
 #include <netdb.h>
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
