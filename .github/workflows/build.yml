@@ -1,14 +1,15 @@
 name: build
 on: [push, workflow_dispatch]
+
 jobs:
-  elf:
+  build:
     runs-on: ubuntu-latest
     container: ps2dev/ps2dev:latest
     steps:
-      - run: apk add --no-cache build-base
+      - run: apk add --no-cache make
       - uses: actions/checkout@v4
       - run: make
       - uses: actions/upload-artifact@v4
         with:
-          name: keyboard
-          path: keyboard.elf
+          name: nettest
+          path: nettest.elf
