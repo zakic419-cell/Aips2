@@ -31,7 +31,7 @@ extern unsigned int size_PS2KBD_irx;
 extern unsigned int size_DEV9_irx, size_NETMAN_irx, size_SMAP_irx, size_ROOTS_pem;
 
 static char padbuf[256] __attribute__((aligned(64)));
-static char key[256], question[200], body[1024], request[2048], response[32768], answer[4096];
+static char key[256], question[200], body[70000], request[72000], history[64000], response[32768], answer[4096];
 static WOLFSSL_CTX *ctx;
 static int bad_depth = -1;
 
@@ -266,20 +266,43 @@ static int json_string(const char *name)
 
 static int answered;
 
+/* Writes one chat turn as JSON, escaping the text. */
+static int add_turn(char *out, const char *role, const char *text)
+{
+    int n = sprintf(out, "{\"role\":\"%s\",\"parts\":[{\"text\":\"", role);
+    for (; *text; text++) {
+        if (*text == '"' || *text == '\\') { out[n++] = '\\'; out[n++] = *text; }
+        else if (*text == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
+        else out[n++] = (unsigned char)*text < 32 ? ' ' : *text;
+    }
+    return n + sprintf(out + n, "\"}]},");
+}
+
+/* Saves the last question and answer. Drops the oldest pair only when full. */
+static void remember(void)
+{
+    static char turns[10000];
+    int n = add_turn(turns, "user", question);
+    n += add_turn(turns + n, "model", answer);
+    while (strlen(history) + n >= sizeof(history)) {
+        char *next = strstr(history + 1, "{\"role\":\"user\"");
+        if (next) memmove(history, next, strlen(next) + 1);
+        else history[0] = 0;
+    }
+    strcat(history, turns);
+}
+
 static const char *ask_model(struct in_addr ip, const char *model)
 {
     struct sockaddr_in addr;
     WOLFSSL *ssl;
-    int sock, n, i, total = 0, len = 0;
+    int sock, n, total = 0, len = 0;
     static char err[64];
 
-    len = sprintf(body, "{\"contents\":[{\"parts\":[{\"text\":\""
-                  "Answer in plain English, under 80 words. ");
-    for (i = 0; question[i]; i++) {
-        if (question[i] == '"' || question[i] == '\\') body[len++] = '\\';
-        body[len++] = question[i];
-    }
-    strcpy(body + len, "\"}]}]}");
+    len = sprintf(body, "{\"systemInstruction\":{\"parts\":[{\"text\":"
+                  "\"Answer in plain English, under 80 words.\"}]},\"contents\":[%s", history);
+    len += add_turn(body + len, "user", question);
+    strcpy(body + len - 1, "]}");   /* replaces the last comma */
     snprintf(request, sizeof(request),
              "POST /v1beta/models/%s:generateContent HTTP/1.0\r\n"
              "Host: " HOST "\r\nConnection: close\r\nx-goog-api-key: %s\r\n"
@@ -340,6 +363,7 @@ static const char *ask(struct in_addr ip)
     for (i = 0; i < 4 && !answered; i++) {
         scr_printf("\n  Trying %s\n", models[i]);
         result = ask_model(ip, models[i]);
+        if (answered) remember();
         if (!answered) scr_printf("  %.200s\n", result);
     }
     return result;
