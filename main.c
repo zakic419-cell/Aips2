@@ -34,7 +34,7 @@ extern unsigned int size_PS2KBD_irx;
 extern unsigned int size_DEV9_irx, size_NETMAN_irx, size_SMAP_irx, size_ROOTS_pem;
 
 static char padbuf[256] __attribute__((aligned(64)));
-static char key[256], question[240], body[70000], request[72000], history[64000], response[32768], answer[4096];
+static char key[256], question[1000], body[70000], request[72000], history[64000], response[32768], answer[4096];
 static WOLFSSL_CTX *ctx;
 static int bad_depth = -1;
 
@@ -168,7 +168,7 @@ static void text(int x, int y, float size, u64 color, const char *t)
         for (r = 0; r < 24; r++)
             for (a = 0; a < 32; a = b + 1) {
                 for (b = a; b < 32 && (q->row[r] >> b & 1); b++) {}
-                if (b > a) gsKit_prim_sprite(gs, x + a, y + r - 3, x + b, y + r - 2, 2, color);
+                if (b > a) gsKit_prim_sprite(gs, x + a, y + r - 3, x + b + 1, y + r - 1, 2, color);
             }
         x += q->adv;
     }
@@ -462,7 +462,7 @@ static int add_turn(char *out, const char *role, const char *text)
 /* Saves the last question and answer. Drops the oldest pair only when full. */
 static void remember(void)
 {
-    static char turns[10000];
+    static char turns[14000];
     int n = add_turn(turns, "user", question);
     n += add_turn(turns + n, "model", answer);
     while (strlen(history) + n >= sizeof(history)) {
@@ -481,7 +481,7 @@ static const char *ask_model(struct in_addr ip, const char *model)
     static char err[64];
 
     len = sprintf(body, "{\"systemInstruction\":{\"parts\":[{\"text\":"
-                  "\"Reply in the language of the user. Plain text, no markdown, under 80 words.\"}]},\"contents\":[%s", history);
+                  "\"Reply in the language of the user. Plain text, no markdown, under 150 words.\"}]},\"contents\":[%s", history);
     len += add_turn(body + len, "user", question);
     strcpy(body + len - 1, "]}");   /* replaces the last comma */
     snprintf(request, sizeof(request),
