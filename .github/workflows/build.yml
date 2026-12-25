@@ -1,5 +1,6 @@
 name: build
 on: [push, workflow_dispatch]
+
 jobs:
   elf:
     runs-on: ubuntu-latest
@@ -10,5 +11,5 @@ jobs:
       - run: make
       - uses: actions/upload-artifact@v4
         with:
-          name: keyboard
-          path: keyboard.elf
+          name: nettest
+          path: nettest.elf
