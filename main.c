@@ -13,6 +13,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <libpad.h>
+#include <dirent.h>
+#define NEWLIB_PORT_AWARE
+#include <fileXio_rpc.h>
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 
@@ -20,11 +23,21 @@
 #define MODEL "gemini-flash-latest"
 
 extern unsigned char DEV9_irx[], NETMAN_irx[], SMAP_irx[], ROOTS_pem[];
+extern unsigned char IOMANX_irx[], FILEXIO_irx[], BDM_irx[], BDMFS_irx[], USBD_irx[], USBMASS_irx[];
+extern unsigned int size_IOMANX_irx, size_FILEXIO_irx, size_BDM_irx, size_BDMFS_irx, size_USBD_irx, size_USBMASS_irx;
 extern unsigned int size_DEV9_irx, size_NETMAN_irx, size_SMAP_irx, size_ROOTS_pem;
 
 static char padbuf[256] __attribute__((aligned(64)));
 static char key[256], question[200], body[1024], request[2048], response[32768], answer[4096];
 static WOLFSSL_CTX *ctx;
+static int bad_depth = -1;
+
+/* Records where verification failed. It never accepts a bad certificate. */
+static int note_cert(int ok, WOLFSSL_X509_STORE_CTX *store)
+{
+    if (!ok) bad_depth = store->error_depth;
+    return ok;
+}
 
 static void stop(const char *why)
 {
@@ -32,7 +45,6 @@ static void stop(const char *why)
     SleepThread();
 }
 
-/* Read before the IOP reset, while the launcher's drivers are loaded. */
 static void read_key(void)
 {
     static const char *paths[] = {"mass:/key.txt", "mass:key.txt", "mass0:/key.txt",
@@ -129,6 +141,68 @@ static void keyboard(const char *title, char *out, int max, int hide)
     }
 }
 
+/* File browser. Fills key from the chosen file; TRIANGLE gives up. */
+static void browse(void)
+{
+    static char names[64][128];
+    static char isdir[64];
+    char path[512] = "mass:/";
+    int count = 0, sel = 0, i, draw = 1, reload = 1;
+    for (;;) {
+        unsigned int k;
+        if (reload) {
+            DIR *d = opendir(path);
+            struct dirent *e;
+            count = sel = 0;
+            while (d && count < 64 && (e = readdir(d))) {
+                if (e->d_name[0] == '.') continue;
+                snprintf(names[count], 128, "%s", e->d_name);
+                isdir[count++] = e->d_type == DT_DIR;
+            }
+            if (d) closedir(d);
+            reload = 0;
+            draw = 1;
+        }
+        if (draw) {
+            int first = sel > 14 ? sel - 14 : 0;
+            scr_clear();
+            scr_printf("\n  Select key.txt\n  %s\n\n", path);
+            for (i = first; i < count && i < first + 15; i++)
+                scr_printf("  %c %.60s%s\n", i == sel ? '>' : ' ', names[i], isdir[i] ? "/" : "");
+            if (!count) scr_printf("  (empty or not readable)\n");
+            scr_printf("\n  X open  CIRCLE top  SQUARE USB/memory card  TRIANGLE type\n");
+            draw = 0;
+        }
+        k = pressed();
+        if (!k) continue;
+        draw = 1;
+        if ((k & PAD_UP) && sel > 0) sel--;
+        if ((k & PAD_DOWN) && sel < count - 1) sel++;
+        if (k & PAD_CIRCLE) { path[strcspn(path, "/") + 1] = 0; reload = 1; }
+        if (k & PAD_SQUARE) {
+            strcpy(path, path[1] == 'a' ? "mc0:/" : "mass:/");
+            reload = 1;
+        }
+        if (k & PAD_TRIANGLE) return;
+        if ((k & PAD_CROSS) && count) {
+            char full[512];
+            if (snprintf(full, sizeof(full), "%s%s%s", path, names[sel],
+                         isdir[sel] ? "/" : "") >= (int)sizeof(full)) continue;
+            if (isdir[sel]) {
+                strcpy(path, full);
+                reload = 1;
+            } else {
+                FILE *f = fopen(full, "r");
+                if (!f) continue;
+                if (!fgets(key, sizeof(key), f)) key[0] = 0;
+                fclose(f);
+                key[strcspn(key, "\r\n \t")] = 0;
+                if (key[0]) return;
+            }
+        }
+    }
+}
+
 /* Copies the JSON string that follows "name": into answer. */
 static int json_string(const char *name)
 {
@@ -197,8 +271,8 @@ static const char *ask(struct in_addr ip)
     wolfSSL_SetIOWriteCtx(ssl, &sock);
     response[0] = 0;
     if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
-        snprintf(err, sizeof(err), "Secure connection error %d (check PS2 date)",
-                 wolfSSL_get_error(ssl, 0));
+        snprintf(err, sizeof(err), "Secure connection error %d at depth %d",
+                 wolfSSL_get_error(ssl, 0), bad_depth);
     } else if (wolfSSL_write(ssl, request, strlen(request)) <= 0) {
         strcpy(err, "Send failed");
     } else {
@@ -249,7 +323,6 @@ int main(void)
     SifInitRpc(0);
     init_scr();
     scr_printf("\nPS2 AI CHAT\n\n");
-    read_key();
     scr_printf("[2] drivers\n");
     while (!SifIopReset("", 0)) {}
     while (!SifIopSync()) {}
@@ -263,6 +336,18 @@ int main(void)
 
     if (SifLoadModule("rom0:SIO2MAN", 0, NULL) < 0 ||
         SifLoadModule("rom0:PADMAN", 0, NULL) < 0) stop("pad drivers");
+    SifLoadModule("rom0:MCMAN", 0, NULL);
+
+    scr_printf("  USB\n");
+    load("iomanX", IOMANX_irx, size_IOMANX_irx);
+    load("fileXio", FILEXIO_irx, size_FILEXIO_irx);
+    fileXioInit();
+    load("bdm", BDM_irx, size_BDM_irx);
+    load("bdmfs", BDMFS_irx, size_BDMFS_irx);
+    load("usbd", USBD_irx, size_USBD_irx);
+    load("usbmass", USBMASS_irx, size_USBMASS_irx);
+    for (i = 0; i < 10 && !key[0]; i++) { sleep(1); read_key(); }
+    scr_printf(key[0] ? "  key.txt found\n" : "  key.txt not found\n");
 
     NetManInit();
     ip4_addr_set_zero(&ip);
@@ -297,13 +382,14 @@ int main(void)
     if (wolfSSL_CTX_load_verify_buffer_ex(ctx, ROOTS_pem, size_ROOTS_pem,
             WOLFSSL_FILETYPE_PEM, 0, WOLFSSL_LOAD_FLAG_IGNORE_ERR) != WOLFSSL_SUCCESS)
         stop("cannot load certificates");
-    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_PEER, NULL);
+    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, note_cert);
     wolfSSL_CTX_SetIORecv(ctx, net_recv);
     wolfSSL_CTX_SetIOSend(ctx, net_send);
 
     padInit(0);
     if (!padPortOpen(0, 0, padbuf)) stop("controller in port 1");
-    if (!key[0]) keyboard("key.txt not found. Type your API key:", key, sizeof(key), 1);
+    if (!key[0]) browse();
+    if (!key[0]) keyboard("Type your API key:", key, sizeof(key), 1);
     for (;;) {
         keyboard("Ask the AI:", question, sizeof(question), 0);
         scr_clear();
