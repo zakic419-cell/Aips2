@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <libpad.h>
 #include <dirent.h>
+#include <sys/time.h>
 #define NEWLIB_PORT_AWARE
 #include <fileXio_rpc.h>
 #include <wolfssl/options.h>
@@ -69,7 +70,14 @@ static void load(const char *name, void *irx, unsigned int size)
 
 static int net_recv(WOLFSSL *ssl, char *buf, int size, void *ctx)
 {
-    int n = lwip_recv(*(int *)ctx, buf, size, 0);
+    int sock = *(int *)ctx, n;
+    struct timeval wait = {40, 0};
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(sock, &set);
+    if (lwip_select(sock + 1, &set, NULL, NULL, &wait) <= 0)
+        return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+    n = lwip_recv(sock, buf, size, 0);
     (void)ssl;
     return n > 0 ? n : WOLFSSL_CBIO_ERR_CONN_CLOSE;
 }
@@ -247,7 +255,7 @@ static const char *ask(struct in_addr ip)
     strcpy(body + len, "\"}]}]}");
     snprintf(request, sizeof(request),
              "POST /v1beta/models/" MODEL ":generateContent HTTP/1.0\r\n"
-             "Host: " HOST "\r\nx-goog-api-key: %s\r\n"
+             "Host: " HOST "\r\nConnection: close\r\nx-goog-api-key: %s\r\n"
              "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
              key, (int)strlen(body), body);
 
@@ -257,6 +265,7 @@ static const char *ask(struct in_addr ip)
     addr.sin_addr = ip;
     sock = lwip_socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return "No socket";
+    scr_printf("  1. connecting\n");
     if (lwip_connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         lwip_close(sock);
         return "Cannot connect";
@@ -270,17 +279,20 @@ static const char *ask(struct in_addr ip)
     wolfSSL_SetIOReadCtx(ssl, &sock);
     wolfSSL_SetIOWriteCtx(ssl, &sock);
     response[0] = 0;
+    scr_printf("  2. securing\n");
     if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
         snprintf(err, sizeof(err), "Secure connection error %d at depth %d",
                  wolfSSL_get_error(ssl, 0), bad_depth);
+    } else if ((scr_printf("  3. sending\n"), 0)) {
     } else if (wolfSSL_write(ssl, request, strlen(request)) <= 0) {
         strcpy(err, "Send failed");
     } else {
+        scr_printf("  4. waiting for answer\n");
         while (total < (int)sizeof(response) - 1 &&
                (n = wolfSSL_read(ssl, response + total, sizeof(response) - 1 - total)) > 0)
             total += n;
         response[total] = 0;
-        strcpy(err, "No readable answer");
+        strcpy(err, total ? "No readable answer" : "Server did not answer (timeout)");
     }
     wolfSSL_free(ssl);
     lwip_close(sock);
