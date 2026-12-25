@@ -34,7 +34,7 @@ extern unsigned int size_PS2KBD_irx;
 extern unsigned int size_DEV9_irx, size_NETMAN_irx, size_SMAP_irx, size_ROOTS_pem;
 
 static char padbuf[256] __attribute__((aligned(64)));
-static char key[256], question[200], body[70000], request[72000], history[64000], response[32768], answer[4096];
+static char key[256], question[240], body[70000], request[72000], history[64000], response[32768], answer[4096];
 static WOLFSSL_CTX *ctx;
 static int bad_depth = -1;
 
@@ -144,31 +144,60 @@ static void box(int x, int y, int w, int h, u64 color)
     gsKit_prim_sprite(gs, x, y, x + w, y + h, 1, color);
 }
 
-static void text(int x, int y, float size, u64 color, const char *s)
+#include "ar.h"
+
+static int width(const char *t)
 {
-    gsKit_fontm_print_scaled(gs, font, x, y, 2, size, color, s);
+    unsigned short g[256];
+    int rtl, i, w = 0, n = shape(t, g, &rtl);
+    for (i = 0; i < n; i++) w += glyph(g[i])->adv;
+    return w;
+}
+
+/* English uses the PS2 font; anything else uses ours. */
+static void text(int x, int y, float size, u64 color, const char *t)
+{
+    unsigned short g[256];
+    int rtl, i, n, r, a, b;
+    const char *p = t;
+    while (*p > 0 && *p < 127) p++;
+    if (!*p) { gsKit_fontm_print_scaled(gs, font, x, y, 2, size, color, t); return; }
+    n = shape(t, g, &rtl);
+    for (i = 0; i < n; i++) {
+        const glyph_t *q = glyph(g[i]);
+        for (r = 0; r < 24; r++)
+            for (a = 0; a < 32; a = b + 1) {
+                for (b = a; b < 32 && (q->row[r] >> b & 1); b++) {}
+                if (b > a) gsKit_prim_sprite(gs, x + a, y + r - 3, x + b, y + r - 2, 2, color);
+            }
+        x += q->adv;
+    }
 }
 
 /* Word wrap. Draws lines first..first+max-1 and returns the total. */
 static int wrap(const char *s, int x, int y, u64 color, int first, int max)
 {
-    int total = 0;
+    int total = 0, para_rtl = 0, start = 1;
     while (*s) {
-        char line[COLS + 1];
-        int n = 0, cut;
-        while (s[n] && s[n] != '\n' && n < COLS) n++;
-        cut = n;
-        if (n == COLS && s[n] != ' ')
-            while (cut > 0 && s[cut] != ' ') cut--;
-        if (!cut) cut = n;
+        char line[256];
+        const char *p = s, *space = NULL;
+        int chars = 0, cut;
+        while (*p && *p != '\n' && chars < COLS && p - s < 250) {
+            if (*p == ' ') space = p;
+            utf8(&p);
+            chars++;
+        }
+        cut = (*p && *p != '\n' && *p != ' ' && space) ? space - s : p - s;
         memcpy(line, s, cut);
         line[cut] = 0;
+        if (start) { unsigned short g[256]; shape(line, g, &para_rtl); }
         if (total >= first && total < first + max)
-            text(x, y + (total - first) * 22, 0.55f, color, line);
+            text(para_rtl ? 590 - width(line) : x, y + (total - first) * 22, 0.55f, color, line);
         total++;
         s += cut;
         while (*s == ' ') s++;
-        if (*s == '\n') s++;
+        start = *s == '\n';
+        if (start) s++;
     }
     return total;
 }
@@ -186,26 +215,72 @@ static void ui_end(void)
     gsKit_sync_flip(gs);
 }
 
-static void bubble(const char *q)
+static const char *tail(const char *s, int chars)
 {
-    int len = strlen(q), show = len > 40 ? 40 : len;
-    char s[48];
-    snprintf(s, sizeof(s), "%s%s", len > 40 ? "..." : "", q + len - show);
-    box(590 - 40 - strlen(s) * 11, 60, 40 + strlen(s) * 11, 34, BUBBLE);
-    text(590 - 20 - strlen(s) * 11, 68, 0.55f, WHITE, s);
+    const char *p = s + strlen(s);
+    while (p > s && chars) if ((*--p & 0xC0) != 0x80) chars--;
+    return p;
 }
 
-static int kbd_enter(void)
+static void bubble(const char *q)
 {
+    const char *part = tail(q, 36);
+    int w = width(part);
+    if (strlen(part) == (size_t)0) return;
+    box(550 - w, 60, w + 40, 34, BUBBLE);
+    text(570 - w, 68, 0.55f, WHITE, part);
+}
+
+/* Special keys arrive as ESC + number (HID code - 0x39). */
+#define KEY_F2     (256 + 2)
+#define KEY_PGUP   (256 + 18)
+#define KEY_DELETE (256 + 19)
+#define KEY_PGDN   (256 + 21)
+#define KEY_DOWN   (256 + 24)
+#define KEY_UP     (256 + 25)
+
+static int kbd_get(void)
+{
+    static int escape = 0;
     char c;
-    while (PS2KbdRead(&c) == 1)
-        if (c == '\n' || c == '\r') return 1;
+    while (PS2KbdRead(&c) == 1) {
+        if (escape) { escape = 0; return 256 + (unsigned char)c; }
+        if (c == 0x1B) escape = 1;
+        else return (unsigned char)c;
+    }
     return 0;
+}
+
+static int arabic = 0;
+
+/* Arabic (101) layout for a USB keyboard. */
+static const char *to_arabic(int c)
+{
+    static const char en[] = "qwertyuiop[]asdfghjkl;'zxcvbnm,./`?HYN";
+    static const char *ar[] = {"ض","ص","ث","ق","ف","غ","ع","ه","خ","ح","ج","د","ش","س","ي","ب","ل","ا","ت","ن","م","ك","ط",
+        "ئ","ء","ؤ","ر","لا","ى","ة","و","ز","ظ","ذ","؟","أ","إ","آ"};
+    const char *p = c ? strchr(en, c) : NULL;
+    return p ? ar[p - en] : NULL;
+}
+
+static void append(char *out, int *len, int max, const char *s)
+{
+    int n = strlen(s);
+    if (*len + n < max) { strcpy(out + *len, s); *len += n; }
+}
+
+static void erase(char *out, int *len)
+{
+    while (*len && (out[--*len] & 0xC0) == 0x80) {}
+    out[*len] = 0;
 }
 
 static void keyboard(const char *title, char *out, int max, int hide)
 {
     static const char *rows[] = {"1234567890-_", "qwertyuiop.,", "asdfghjkl?!'", "zxcvbnm:;+=@"};
+    static const char *grid[4][12] = {{"1","2","3","4","5","6","7","8","9","0","؟","،"},
+        {"ض","ص","ث","ق","ف","غ","ع","ه","خ","ح","ج","د"}, {"ش","س","ي","ب","ل","ا","ت","ن","م","ك","ط","ذ"},
+        {"ئ","ء","ؤ","ر","ى","ة","و","ز","ظ","أ","إ","آ"}};
     int x = 0, y = 1, shift = 0, len = 0, r, c, draw = 1;
     out[0] = 0;
     for (;;) {
@@ -219,34 +294,39 @@ static void keyboard(const char *title, char *out, int max, int hide)
             } else {
                 if (!history[0]) text(150, 120, 0.9f, BLUE, "Hello, how can I help?");
                 else wrap(answer, 40, 70, GREY, 0, 6);
-                snprintf(input, sizeof(input), "%s_", len ? out + (len > 42 ? len - 42 : 0) : "");
+                snprintf(input, sizeof(input), "%s_", len ? tail(out, 40) : "");
             }
             box(30, 212, 580, 36, PANEL);
             text(46, 221, 0.55f, len ? WHITE : GREY, len || hide ? input : "Ask PS2 AI");
             for (r = 0; r < 4; r++)
                 for (c = 0; c < 12; c++) {
-                    char ch[2] = {rows[r][c], 0};
+                    char ch[5] = {rows[r][c], 0};
                     if (shift && ch[0] >= 'a' && ch[0] <= 'z') ch[0] -= 32;
+                    if (arabic && !hide) strcpy(ch, grid[r][c]);
                     box(38 + c * 47, 262 + r * 34, 43, 30, (r == y && c == x) ? BLUE : PANEL);
                     text(52 + c * 47, 268 + r * 34, 0.55f, WHITE, ch);
                 }
-            text(40, 408, 0.42f, GREY, "X type  SQUARE delete  TRIANGLE space  L1 caps  START send");
+            text(40, 408, 0.42f, GREY, "X type  SQUARE delete  TRIANGLE space  L1 caps  SELECT/F2 language  START send");
             ui_end();
             draw = 0;
         }
         k = pressed();
         {
-            char c;
-            while (PS2KbdRead(&c) == 1) {
+            int c;
+            while ((c = kbd_get()) != 0) {
+                const char *a = arabic && !hide ? to_arabic(c) : NULL;
+                draw = 1;
                 if (c == '\n' || c == '\r') {
                     if (len) return;
-                } else if (c == 8 || c == 127) {
-                    if (len) out[--len] = 0;
-                    draw = 1;
-                } else if (c >= 32 && c < 127 && len < max - 1) {
-                    out[len++] = c;
-                    out[len] = 0;
-                    draw = 1;
+                } else if (c == KEY_F2) {
+                    arabic = !arabic;
+                } else if (c == 8 || c == 127 || c == KEY_DELETE) {
+                    erase(out, &len);
+                } else if (a) {
+                    append(out, &len, max, a);
+                } else if (c >= 32 && c < 127) {
+                    char one[2] = {c, 0};
+                    append(out, &len, max, one);
                 }
             }
         }
@@ -257,13 +337,13 @@ static void keyboard(const char *title, char *out, int max, int hide)
         if (k & PAD_UP) y = (y + 3) % 4;
         if (k & PAD_DOWN) y = (y + 1) % 4;
         if (k & PAD_L1) shift = !shift;
-        if ((k & (PAD_CROSS | PAD_TRIANGLE)) && len < max - 1) {
-            char ch = (k & PAD_TRIANGLE) ? ' ' : rows[y][x];
-            if (shift && ch >= 'a' && ch <= 'z') ch -= 32;
-            out[len++] = ch;
-            out[len] = 0;
+        if (k & PAD_SELECT) arabic = !arabic;
+        if (k & (PAD_CROSS | PAD_TRIANGLE)) {
+            char ch[2] = {(k & PAD_TRIANGLE) ? ' ' : rows[y][x], 0};
+            if (shift && ch[0] >= 'a' && ch[0] <= 'z') ch[0] -= 32;
+            append(out, &len, max, arabic && !hide && !(k & PAD_TRIANGLE) ? grid[y][x] : ch);
         }
-        if ((k & PAD_SQUARE) && len) out[--len] = 0;
+        if (k & PAD_SQUARE) erase(out, &len);
         if ((k & PAD_START) && len) return;
     }
 }
@@ -349,10 +429,17 @@ static int json_string(const char *name)
                 unsigned int code = 0;
                 sscanf(p, "%4x", &code);
                 for (ch = 0; ch < 4 && *p; ch++) p++;
-                ch = code < 128 ? (char)code : '?';
+                if (code >= 0x800 && n < sizeof(answer) - 4) {
+                    answer[n++] = 0xE0 | (code >> 12);
+                    answer[n++] = 0x80 | (code >> 6 & 63);
+                    ch = 0x80 | (code & 63);
+                } else if (code >= 128) {
+                    answer[n++] = 0xC0 | (code >> 6);
+                    ch = 0x80 | (code & 63);
+                } else ch = code;
             }
         }
-        if ((unsigned char)ch < 128) answer[n++] = ch;
+        answer[n++] = ch;
     }
     answer[n] = 0;
     return 1;
@@ -394,7 +481,7 @@ static const char *ask_model(struct in_addr ip, const char *model)
     static char err[64];
 
     len = sprintf(body, "{\"systemInstruction\":{\"parts\":[{\"text\":"
-                  "\"Answer in plain English, under 80 words.\"}]},\"contents\":[%s", history);
+                  "\"Reply in the language of the user. Plain text, no markdown, under 80 words.\"}]},\"contents\":[%s", history);
     len += add_turn(body + len, "user", question);
     strcpy(body + len - 1, "]}");   /* replaces the last comma */
     snprintf(request, sizeof(request),
@@ -464,7 +551,7 @@ static const char *ask(struct in_addr ip)
 
 static void show(const char *reply)
 {
-    int first = 0, total, draw = 1;
+    int first = 0, total = 0, draw = 1;
     for (;;) {
         unsigned int k;
         if (draw) {
@@ -477,9 +564,15 @@ static void show(const char *reply)
             draw = 0;
         }
         k = pressed();
-        if ((k & PAD_CROSS) || kbd_enter()) return;
-        if ((k & PAD_DOWN) && first + 12 < total) { first++; draw = 1; }
-        if ((k & PAD_UP) && first > 0) { first--; draw = 1; }
+        int c = kbd_get(), last = total > 12 ? total - 12 : 0, old = first;
+        if ((k & PAD_CROSS) || c == '\n' || c == '\r') return;
+        if ((k & PAD_DOWN) || c == KEY_DOWN) first++;
+        if ((k & PAD_UP) || c == KEY_UP) first--;
+        if (c == KEY_PGDN) first += 10;
+        if (c == KEY_PGUP) first -= 10;
+        if (first > last) first = last;
+        if (first < 0) first = 0;
+        if (first != old) draw = 1;
     }
 }
 
