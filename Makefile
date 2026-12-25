@@ -1,8 +1,11 @@
 EE_BIN = nettest.elf
 EE_OBJS = main.o ps2dev9_irx.o netman_irx.o smap_irx.o roots_pem.o iomanX_irx.o fileXio_irx.o bdm_irx.o bdmfs_fatfs_irx.o usbd_irx.o usbmass_bd_irx.o ps2kbd_irx.o
-EE_LIBS = -ldebug -lpad -lkbd -lfileXio -lpatches -lnetman -lps2ip -lwolfssl -lm
+EE_LIBS = -ldebug -lgskit -ldmakit -lpad -lkbd -lfileXio -lpatches -lnetman -lps2ip -lwolfssl -lm
 EE_INCS += -I$(PS2SDK)/ports/include
 EE_LDFLAGS += -L$(PS2SDK)/ports/lib
+
+EE_INCS += -I$(GSKIT)/include
+EE_LDFLAGS += -L$(GSKIT)/lib
 
 all: $(EE_BIN)
 
