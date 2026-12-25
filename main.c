@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <wolfssl/options.h>
+#include <wolfssl/ssl.h>
 
 #define HOST "generativelanguage.googleapis.com"
 
@@ -43,6 +45,57 @@ static void load(const char *name, void *irx, unsigned int size)
     int id = SifExecModuleBuffer(irx, size, 0, NULL, &result);
     scr_printf("  %s: id=%d result=%d\n", name, id, result);
     if (id < 0 || result == 1) stop("driver did not load");
+}
+
+static int net_recv(WOLFSSL *ssl, char *buf, int size, void *ctx)
+{
+    int n = lwip_recv(*(int *)ctx, buf, size, 0);
+    (void)ssl;
+    return n > 0 ? n : WOLFSSL_CBIO_ERR_CONN_CLOSE;
+}
+
+static int net_send(WOLFSSL *ssl, char *buf, int size, void *ctx)
+{
+    int n = lwip_send(*(int *)ctx, buf, size, 0);
+    (void)ssl;
+    return n > 0 ? n : WOLFSSL_CBIO_ERR_CONN_CLOSE;
+}
+
+/* Test only: the server certificate is NOT checked and no key is sent.
+   Certificate checking has to be added before the key goes over this. */
+static void https_test(int sock)
+{
+    static const char req[] =
+        "GET / HTTP/1.1\r\nHost: " HOST "\r\nConnection: close\r\n\r\n";
+    char reply[128] = {0};
+    WOLFSSL_CTX *ctx;
+    WOLFSSL *ssl;
+
+    scr_printf("[7] HTTPS handshake\n");
+    wolfSSL_Init();
+    ctx = wolfSSL_CTX_new(wolfTLSv1_2_client_method());
+    if (!ctx) stop("SSL setup");
+    wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, NULL);
+    wolfSSL_CTX_SetIORecv(ctx, net_recv);
+    wolfSSL_CTX_SetIOSend(ctx, net_send);
+    ssl = wolfSSL_new(ctx);
+    if (!ssl) stop("SSL session (maybe random numbers)");
+#ifdef HAVE_SNI
+    wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, HOST, strlen(HOST));
+#endif
+    wolfSSL_SetIOReadCtx(ssl, &sock);
+    wolfSSL_SetIOWriteCtx(ssl, &sock);
+    if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
+        scr_printf("  SSL error %d\n", wolfSSL_get_error(ssl, 0));
+        stop("handshake");
+    }
+    scr_printf("  OK\n[8] server reply\n");
+    if (wolfSSL_write(ssl, req, strlen(req)) <= 0) stop("send");
+    if (wolfSSL_read(ssl, reply, sizeof(reply) - 1) <= 0) stop("no reply");
+    reply[strcspn(reply, "\r\n")] = 0;
+    scr_printf("  %s\n", reply);
+    wolfSSL_free(ssl);
+    wolfSSL_CTX_free(ctx);
 }
 
 int main(void)
@@ -105,9 +158,11 @@ int main(void)
     if (sock < 0) stop("no socket");
     if (lwip_connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0)
         stop("cannot connect");
+    scr_printf("  OK\n");
+    https_test(sock);
     lwip_close(sock);
 
-    scr_printf("  OK\n\nALL TESTS DONE. Next step: HTTPS.\n");
+    scr_printf("\nALL TESTS DONE.\n");
     SleepThread();
     return 0;
 }
