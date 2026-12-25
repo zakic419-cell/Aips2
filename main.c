@@ -21,7 +21,6 @@
 #include <wolfssl/ssl.h>
 
 #define HOST "generativelanguage.googleapis.com"
-#define MODEL "gemini-flash-latest"
 
 extern unsigned char DEV9_irx[], NETMAN_irx[], SMAP_irx[], ROOTS_pem[];
 extern unsigned char IOMANX_irx[], FILEXIO_irx[], BDM_irx[], BDMFS_irx[], USBD_irx[], USBMASS_irx[];
@@ -239,7 +238,9 @@ static int json_string(const char *name)
     return 1;
 }
 
-static const char *ask(struct in_addr ip)
+static int answered;
+
+static const char *ask_model(struct in_addr ip, const char *model)
 {
     struct sockaddr_in addr;
     WOLFSSL *ssl;
@@ -254,10 +255,10 @@ static const char *ask(struct in_addr ip)
     }
     strcpy(body + len, "\"}]}]}");
     snprintf(request, sizeof(request),
-             "POST /v1beta/models/" MODEL ":generateContent HTTP/1.0\r\n"
+             "POST /v1beta/models/%s:generateContent HTTP/1.0\r\n"
              "Host: " HOST "\r\nConnection: close\r\nx-goog-api-key: %s\r\n"
              "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
-             key, (int)strlen(body), body);
+             model, key, (int)strlen(body), body);
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -296,8 +297,26 @@ static const char *ask(struct in_addr ip)
     }
     wolfSSL_free(ssl);
     lwip_close(sock);
-    if (json_string("\"text\"") || json_string("\"message\"")) return answer;
+    if (json_string("\"text\"")) { answered = 1; return answer; }
+    if (json_string("\"message\"")) return answer;
     return err;
+}
+
+/* Tries each light model until one answers. */
+static const char *ask(struct in_addr ip)
+{
+    static const char *models[] = {"gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+                                   
+                                   "gemini-2.5-flash-lite"};
+    const char *result = "";
+    int i;
+    answered = 0;
+    for (i = 0; i < 4 && !answered; i++) {
+        scr_printf("\n  Trying %s\n", models[i]);
+        result = ask_model(ip, models[i]);
+        if (!answered) scr_printf("  %.200s\n", result);
+    }
+    return result;
 }
 
 static void show(const char *text)
